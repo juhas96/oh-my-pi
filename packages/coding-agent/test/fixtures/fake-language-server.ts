@@ -22,6 +22,7 @@ interface Message {
 }
 
 let initializeCount = 0;
+let startupChildPid: number | undefined;
 const openDocuments = new Set<string>();
 const closedDocuments: string[] = [];
 const requestIds: Array<string | number> = [];
@@ -83,6 +84,14 @@ async function handle(message: Message): Promise<void> {
 	switch (message.method) {
 		case "initialize":
 			initializeCount++;
+			if (process.env.FAKE_LS_HOLD_INITIALIZE === "1") {
+				startupChildPid ??= Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], {
+					stdin: "ignore",
+					stdout: "ignore",
+					stderr: "ignore",
+				}).pid;
+				return;
+			}
 			respond(id, {
 				capabilities: { textDocumentSync: 1 },
 				serverInfo: { name: "fake-language-server", version: String(process.pid) },
@@ -93,6 +102,7 @@ async function handle(message: Message): Promise<void> {
 				pid: process.pid,
 				ppid: process.ppid,
 				initializeCount,
+				startupChildPid,
 				open: [...openDocuments],
 				closed: closedDocuments,
 				requestIds,

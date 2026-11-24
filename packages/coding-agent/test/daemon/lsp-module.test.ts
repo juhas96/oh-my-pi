@@ -24,6 +24,7 @@ import {
 	muxServerKey,
 } from "@oh-my-pi/pi-coding-agent/lsp/mux/protocol";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { pidAlive } from "../fixtures/daemon-proc-harness";
 
 const FIXTURE = path.join(import.meta.dir, "..", "fixtures", "fake-language-server.ts");
 const DAEMON_TEST_TIMEOUT_MS = 60_000;
@@ -42,6 +43,7 @@ interface FakeState {
 	pid: number;
 	ppid: number;
 	initializeCount: number;
+	startupChildPid?: number;
 	open: string[];
 	closed: string[];
 	requestIds: Array<string | number>;
@@ -226,6 +228,37 @@ async function trackedState(session: LspSession): Promise<FakeState> {
 }
 
 describe("daemon lsp module", () => {
+	test(
+		"stops an abandoned initializing server and its launcher child without waiting for idle eviction",
+		async () => {
+			const client = await daemon();
+			const server = serverParams();
+			const first = await connect(client, server, { spawnEnv: baseEnv({ FAKE_LS_HOLD_INITIALIZE: "1" }) });
+			first.send(
+				encodeMessageFrame({
+					jsonrpc: "2.0",
+					id: 100,
+					method: "initialize",
+					params: { processId: process.pid, rootUri: null, capabilities: {} },
+				}),
+			);
+			const { pid, startupChildPid } = await trackedState(first);
+			if (startupChildPid === undefined) throw new Error("the launcher child did not start");
+			watchedPids.add(startupChildPid);
+			expect(pidAlive(startupChildPid)).toBe(true);
+			first.close();
+
+			await until("abandoned launcher and its child to exit", () =>
+				!pidAlive(pid) && !pidAlive(startupChildPid) ? true : undefined,
+			);
+
+			const second = await connect(client, server, { reservation: await acquireIdle(client, server) });
+			await second.initialize();
+			expect((await trackedState(second)).pid).not.toBe(pid);
+		},
+		DAEMON_TEST_TIMEOUT_MS,
+	);
+
 	test(
 		"a second sequential session reuses the idle server and gets the cached initialize result without a second initialize reaching it",
 		async () => {

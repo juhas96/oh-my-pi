@@ -758,6 +758,13 @@ class LspServerUnit implements ModuleUnit {
 		session.closed = true;
 		this.#initializeWaiters.delete(session);
 		if (!this.#sessions.delete(session)) return;
+		if (this.#sessions.size === 0 && (!this.#initializeCached || !this.#initializedSent)) {
+			// The idle grace period is for reusable servers. An abandoned launcher
+			// may still be spawning descendants and cannot handle LSP shutdown.
+			this.#stopReason ??= "LSP initialization abandoned";
+			this.#killServer("SIGKILL");
+			return;
+		}
 		for (const uri of session.openUris) {
 			this.#documents.delete(uri);
 			this.#writeServer({ jsonrpc: "2.0", method: "textDocument/didClose", params: { textDocument: { uri } } });
@@ -811,11 +818,11 @@ class LspServerUnit implements ModuleUnit {
 		this.#writeServer({ jsonrpc: "2.0", method: "exit" });
 	}
 
-	#killServer(): void {
+	#killServer(signal?: NodeJS.Signals): void {
 		this.#stopping = true;
 		if (this.#gone) return;
 		try {
-			this.#child.kill();
+			this.#child.kill(signal);
 		} catch {
 			this.#serverExited(-1);
 		}
