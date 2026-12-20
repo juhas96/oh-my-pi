@@ -17,6 +17,8 @@ import type { ToolPathWithSource } from "../extensibility/custom-tools";
 import type {
 	BeforeSubagentSpawnEvent,
 	BeforeSubagentSpawnEventResult,
+	SubagentAdmissionEvent,
+	SubagentAdmissionResult,
 	PreparedExtension,
 	TodoBackendChange,
 } from "../extensibility/extensions/types";
@@ -474,6 +476,14 @@ export interface ToolSession {
 		event: BeforeSubagentSpawnEvent,
 		signal?: AbortSignal,
 	): Promise<BeforeSubagentSpawnEventResult | undefined>;
+	/**
+	 * Fires `subagent_admission` on this session's extensions before a child
+	 * takes a worker permit. Set only on the owning session's runner; the
+	 * admission controller is bound there, not re-bound in subagents. On a
+	 * cold reopen, the current root owner provides it. Undefined when the
+	 * session has no admission handler.
+	 */
+	emitSubagentAdmission?: (event: SubagentAdmissionEvent) => Promise<SubagentAdmissionResult>;
 	/** Auth storage for passing to subagents (avoids re-discovery) */
 	authStorage?: import("../session/auth-storage").AuthStorage;
 	/** Model registry for passing to subagents (avoids re-discovery) */

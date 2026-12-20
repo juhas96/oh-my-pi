@@ -26,6 +26,11 @@ export interface SpawnPermit {
 	release(): void;
 }
 
+/** Admission-aware bodies acquire after preflight. SpawnRun still owns release. */
+export interface DeferredSpawnPermit {
+	acquire(): Promise<SpawnLaunchTiming>;
+}
+
 /** Everything the run body needs from its `SpawnRun`. */
 export interface SpawnRunBody {
 	signal: AbortSignal;
@@ -34,6 +39,8 @@ export interface SpawnRunBody {
 	onArtifactsRetained: (cleanup: () => Promise<void>) => void;
 	/** The run's {@link SpawnRun.tools} tap. */
 	tools: TextTap;
+	/** Present only for a deferred run; absent when the permit was acquired up front. */
+	nativePermit?: DeferredSpawnPermit;
 }
 
 /** Launch-time identity an adopter checks: the pre-claimed agent id and whether the run is job-detached. */
@@ -69,6 +76,10 @@ export class SpawnRun {
 
 	/**
 	 * Acquire a permit, then run `body` and release the permit when it settles.
+	 * With `deferPermit`, the body instead acquires the permit through
+	 * {@link SpawnRunBody.nativePermit} at its own gate point; `started`
+	 * resolves only then, and rejects if the body settles first (a preflight
+	 * or admission failure must not hang adopters waiting on `started`).
 	 * `retire` kills the agent a discarded run registered, once that run settles.
 	 */
 	constructor(
@@ -76,30 +87,59 @@ export class SpawnRun {
 		body: (run: SpawnRunBody) => Promise<AgentToolResult<TaskToolDetails>>,
 		readonly identity: SpawnIdentity,
 		retire?: () => Promise<void>,
+		options?: { deferPermit?: boolean },
 	) {
 		this.#retire = retire;
 		const invokedAt = Date.now();
-		this.started = permit.acquire(this.#controller.signal).then(() => ({ invokedAt, acquiredAt: Date.now() }));
-		this.result = this.started.then(async timing => {
-			try {
-				return await body({
-					signal: this.#controller.signal,
-					timing,
-					onUpdate: update => {
-						this.#lastUpdate = update;
-						return this.#onUpdate?.(update);
-					},
-					onArtifactsRetained: cleanup => {
-						if (this.#onArtifactsRetained) this.#onArtifactsRetained(cleanup);
-						else if (this.#discarded) void cleanup();
-						else this.#retainedCleanup = cleanup;
-					},
-					tools: this.tools,
-				});
-			} finally {
-				permit.release();
-			}
-		});
+		const makeBody = (timing: SpawnLaunchTiming, nativePermit?: DeferredSpawnPermit) =>
+			body({
+				signal: this.#controller.signal,
+				timing,
+				onUpdate: update => {
+					this.#lastUpdate = update;
+					return this.#onUpdate?.(update);
+				},
+				onArtifactsRetained: cleanup => {
+					if (this.#onArtifactsRetained) this.#onArtifactsRetained(cleanup);
+					else if (this.#discarded) void cleanup();
+					else this.#retainedCleanup = cleanup;
+				},
+				tools: this.tools,
+				...(nativePermit ? { nativePermit } : {}),
+			});
+		if (!options?.deferPermit) {
+			this.started = permit.acquire(this.#controller.signal).then(() => ({ invokedAt, acquiredAt: Date.now() }));
+			this.result = this.started.then(async timing => {
+				try {
+					return await makeBody(timing);
+				} finally {
+					permit.release();
+				}
+			});
+		} else {
+			const started = Promise.withResolvers<SpawnLaunchTiming>();
+			this.started = started.promise;
+			// A speculative run can fail preflight before an owner adopts it.
+			void this.started.catch(() => {});
+			let acquired = false;
+			const nativePermit = {
+				acquire: async () => {
+					await permit.acquire(this.#controller.signal);
+					acquired = true;
+					const timing = { invokedAt, acquiredAt: Date.now() };
+					started.resolve(timing);
+					return timing;
+				},
+			};
+			this.result = (async () => {
+				try {
+					return await makeBody({ invokedAt, acquiredAt: invokedAt }, nativePermit);
+				} finally {
+					if (acquired) permit.release();
+					else started.reject(new Error("Subagent settled before acquiring the native permit"));
+				}
+			})();
+		}
 		// Close the tap once the run settles. The rejection handler also keeps an
 		// unadopted run quiet: owners await `result` only after adoption, and a
 		// discarded run is never awaited.

@@ -31,6 +31,62 @@ it("does not stay reachable from a long-lived owner signal once it settles", asy
 	expect(owner.signal.aborted).toBe(false);
 });
 
+it("defers the permit until the body acquires it, then releases once", async () => {
+	let acquired = 0;
+	let released = 0;
+	const deferredPermit = {
+		acquire: async () => {
+			acquired += 1;
+		},
+		release: () => {
+			released += 1;
+		},
+	};
+	const { promise: gate, resolve } = Promise.withResolvers<void>();
+	let acquirePermit: (() => Promise<unknown>) | undefined;
+	const run = new SpawnRun(
+		deferredPermit,
+		async body => {
+			acquirePermit = body.nativePermit?.acquire;
+			await gate;
+			return done;
+		},
+		{ detached: false },
+		undefined,
+		{ deferPermit: true },
+	);
+	// The body runs immediately; `started` waits for the body's own acquire.
+	const early = await Promise.race([run.started.then(() => "started"), Promise.resolve("pending")]);
+	expect(early).toBe("pending");
+	expect(acquired).toBe(0);
+	await acquirePermit!();
+	expect(acquired).toBe(1);
+	const timing = await run.started;
+	expect(typeof timing.acquiredAt).toBe("number");
+	resolve();
+	expect(await run.result).toBe(done);
+	expect(released).toBe(1);
+});
+
+it("rejects started when a deferred body settles without acquiring, so preflight failure is visible", async () => {
+	let released = 0;
+	const run = new SpawnRun(
+		{
+			acquire: async () => {},
+			release: () => {
+				released += 1;
+			},
+		},
+		async () => done,
+		{ detached: false },
+		undefined,
+		{ deferPermit: true },
+	);
+	await expect(run.started).rejects.toThrow("before acquiring");
+	expect(await run.result).toBe(done);
+	expect(released).toBe(0);
+});
+
 it("still aborts an unsettled run when the owner signal aborts", async () => {
 	const owner = new AbortController();
 	const run = new SpawnRun(

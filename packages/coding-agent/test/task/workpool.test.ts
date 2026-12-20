@@ -184,6 +184,25 @@ afterEach(async () => {
 });
 
 describe("WorkPool dispatch", () => {
+	it("reports a batch cancelled, not failed, when its job stops before admission", async () => {
+		const session = makeSession([], 1);
+		const entered = Promise.withResolvers<void>();
+		session.emitSubagentAdmission = async event => {
+			entered.resolve();
+			const aborted = Promise.withResolvers<void>();
+			event.signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+			await aborted.promise;
+			return { action: "block", reason: "cancelled" };
+		};
+		const workpool = pool(session, "waiting");
+		workpool.push(["first"]);
+		await entered.promise;
+		session.asyncJobManager!.cancel(workpool.name, { ownerId: "Main" });
+		await finishPool(session, workpool);
+		expect(workpool.peek()).toMatchObject({ pending: 0, batches: [{ status: "cancelled" }] });
+		expect(workpool.status().items).toMatchObject({ cancelled: 1, failed: 0 });
+	});
+
 	it("spawns while there is room, then queues round-robin, and dispatches to an idle agent", async () => {
 		const cards: CustomMessage[] = [];
 		const session = makeSession(cards);

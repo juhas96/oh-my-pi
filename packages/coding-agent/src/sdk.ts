@@ -348,6 +348,7 @@ import { PromptCacheFanout, type PromptCacheFanoutMember, sendWithPromptCacheHea
 import { wrapStreamFnWithProviderConcurrency } from "./task/provider-concurrency";
 import { sessionDelegationBias } from "./task/prompt-policy";
 import { spawnRootSessionId } from "./task/root-session";
+import { admissionController } from "./task/session-admission";
 import { isScoutSpawnable } from "./task/spawn-policy";
 import { isMainThread } from "./thread/identity";
 import type { StructuredSubagentSchemaMode } from "./task/task-details";
@@ -3154,6 +3155,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getClientBridge: () => session?.clientBridge,
 			emitBeforeSubagentSpawn: (event, signal) =>
 				session?.extensionRunner?.emitBeforeSubagentSpawn(event, signal) ?? Promise.resolve(undefined),
+			get emitSubagentAdmission() {
+				return admissionController(session?.extensionRunner);
+			},
 			queueDeferredDiagnostics: entry => session?.yieldQueue.enqueue(LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE, entry),
 			openAsyncNotify: job => session?.openAsyncNotify(job) ?? (() => {}),
 			queueServiceNotify: entry => session?.queueServiceNotify(entry),

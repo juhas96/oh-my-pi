@@ -61,6 +61,8 @@ import {
 	PerCallModelUnavailableError,
 	type PerCallModelGrants,
 } from "./model-approval";
+import { admissionController, bindSessionAdmission } from "./session-admission";
+import type { EmitSubagentAdmission } from "./subagent-admission";
 import { cfgTaskAgentAccountPools, cfgTaskCapEffortAtParent, taskEffortCeiling } from "./settings";
 import type { AgentDefinition } from "./types";
 
@@ -122,6 +124,7 @@ export interface PersistedReviveSpec {
 	/** The root's artifact manager at revive time; a revived agent adopts it. */
 	readonly artifactManager: ArtifactManagerApi | undefined;
 	readonly preparedExtensions: readonly PreparedExtension[] | undefined;
+	readonly admissionController?: EmitSubagentAdmission;
 	/** {@link root}'s `allowRestrictedExtensionTools` policy, applied when the revived contract is restricted. */
 	readonly allowRestrictedExtensionTools: boolean;
 	readonly authStorage: AuthStorage;
@@ -238,6 +241,7 @@ export function createPersistedSubagentReviverFactory(
 				asyncJobManager: ctx.session.asyncJobManager,
 				artifactManager: ctx.session.sessionManager.getArtifactManager() ?? undefined,
 				preparedExtensions: ctx.session.preparedExtensions,
+				admissionController: admissionController(root.extensionRunner),
 				allowRestrictedExtensionTools: ctx.session.allowRestrictedExtensionTools,
 				authStorage: ctx.authStorage,
 				modelRegistry: ctx.modelRegistry,
@@ -594,6 +598,14 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			await session.dispose();
 			throw error;
 		}
+	}
+	if (spec.admissionController) {
+		bindSessionAdmission(session, spec.admissionController, {
+			id: ref.id,
+			agent: persistedAgentName(ref.displayName, init),
+			modelRole: init.modelRole,
+			pinned: init.perCallModel === true,
+		});
 	}
 	mcpFollower?.bind(session);
 	// Clamp the active set to the persisted list: createAgentSession's

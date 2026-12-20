@@ -10,7 +10,9 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -141,17 +143,35 @@ async function spawnAndPark() {
 	}
 	return {
 		parked: requests.at(-1)!,
+		async openOwner(controller: ExtensionFactory): Promise<AgentSession> {
+			const { session } = await createAgentSession({
+				cwd,
+				authStorage,
+				modelRegistry,
+				settings,
+				model: mock,
+				sessionManager: SessionManager.inMemory(cwd),
+				disableExtensionDiscovery: true,
+				enableLsp: false,
+				enableMCP: false,
+				extensions: [registersAtFirstTurn],
+				topLevelExtensions: [controller],
+			});
+			return session;
+		},
 		/** The reviver a restarted process builds for the parked agent from its session file. */
-		async coldRevive(): Promise<AgentSession> {
-			const owner = {
-				sessionManager: {
-					getCwd: () => cwd,
-					getArtifactManager: () => undefined,
-					getSessionId: () => "root-session",
-				},
-				effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
-				preparedExtensions,
-			} as unknown as AgentSession;
+		async coldRevive(currentOwner?: AgentSession): Promise<AgentSession> {
+			const owner =
+				currentOwner ??
+				({
+					sessionManager: {
+						getCwd: () => cwd,
+						getArtifactManager: () => undefined,
+						getSessionId: () => "root-session",
+					},
+					effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
+					preparedExtensions,
+				} as unknown as AgentSession);
 			const ref = AgentRegistry.global().get(AGENT_ID);
 			if (!ref) throw new Error(`${AGENT_ID} is not registered`);
 			const reviver = await createPersistedSubagentReviverFactory({
@@ -250,6 +270,42 @@ it("cold-revives with the tools an extension registered at its first turn", asyn
 		expect(lateToolOutput(revived)).toBe("late_tool ok");
 	} finally {
 		await revived?.dispose();
+		run.close();
+	}
+}, 30_000);
+
+it("holds a parked worker's first request for the new owner's admission and releases after its tool", async () => {
+	const run = await spawnAndPark();
+	const entered = Promise.withResolvers<string>();
+	const grant = Promise.withResolvers<void>();
+	const released = Promise.withResolvers<string>();
+	let owner: AgentSession | undefined;
+	let revived: AgentSession | undefined;
+	try {
+		owner = await run.openOwner(pi => {
+			pi.on("subagent_admission", async event => {
+				entered.resolve(`${event.phase}:${event.id}:${event.model}`);
+				await grant.promise;
+				return {
+					action: "admit",
+					release(reason) {
+						released.resolve(`${reason}:${revived && lateToolOutput(revived)}`);
+					},
+				};
+			});
+		});
+		revived = await run.coldRevive(owner);
+		const waking = run.wake(revived);
+		expect(await Promise.race([entered.promise, waking.then(() => "unadmitted")])).toBe(
+			`resume:${AGENT_ID}:mock/mock-model`,
+		);
+		grant.resolve();
+		await waking;
+		expect(await released.promise).toBe("settled:late_tool ok");
+	} finally {
+		grant.resolve();
+		await revived?.dispose();
+		await owner?.dispose();
 		run.close();
 	}
 }, 30_000);

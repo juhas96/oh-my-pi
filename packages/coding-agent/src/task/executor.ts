@@ -164,6 +164,8 @@ import { subprocessToolRegistry } from "./subprocess-tool-registry";
 import { recordStepsSent, type StepProgress, type StepReportRoute, sendStepReport } from "./steps";
 import type { WorkPoolYieldItem } from "./workpool-yield";
 import type { PromptCacheFanoutMember } from "./prompt-cache-fanout";
+import { bindSessionAdmission } from "./session-admission";
+import type { EmitSubagentAdmission, SubagentAdmissionRun } from "./subagent-admission";
 import { MAX_YIELD_TOOL_ERRORS, remindUntilYield, supersedesYield, toolResultText } from "./yield-driver";
 import {
 	type AgentDefinition,
@@ -557,6 +559,9 @@ export interface ExecutorOptions {
 	modelRole?: string;
 	/** Extension routing note for the chosen model; surfaced as `resolvedModelRoute`. */
 	modelRoute?: string;
+	/** Owner's controller for later runs, and the grant for this assignment only. */
+	subagentAdmissionController?: EmitSubagentAdmission;
+	subagentAdmission?: SubagentAdmissionRun;
 	/**
 	 * Active model selector of the parent session, used as an auth-aware fallback
 	 * if the resolved subagent model has no working credentials. See #985.
@@ -5162,6 +5167,7 @@ interface WarmReviveCapture {
 	spec: SubagentSessionSpec;
 	/** A per-call worker never switches models; its warm revive keeps only the exact saved model. */
 	perCallModel: boolean;
+	admissionController?: EmitSubagentAdmission;
 	/** Re-captured whenever the live session is disposed, so a revive restores its latest settings writes. */
 	settings: SubagentSettingsRecipe;
 	parentArtifactManager: ArtifactManagerApi | undefined;
@@ -5376,6 +5382,14 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 			} catch (error) {
 				mcpFollower?.dispose();
 				throw error;
+			}
+			if (capture.admissionController) {
+				bindSessionAdmission(revived, capture.admissionController, {
+					id,
+					agent: capture.agentName,
+					modelRole: capture.wake.modelRole,
+					pinned: capture.perCallModel,
+				});
 			}
 			mcpFollower?.bind(revived);
 			trackSubagentSettings(revived, capture);
@@ -5670,6 +5684,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	// Until the run's result is final, an IRC message waits for its own wake
 	// turn instead of one this run's monitor would take as the result.
 	let releaseIrcWakes: (() => void) | undefined;
+	let finishAdmissionLaunch: (() => void) | undefined;
 	let registryAbortUnsubscribe: (() => void) | null = null;
 	let reviveSession: AgentReviver | null = null;
 	const wakeOptions: IrcWakeTurnMonitorOptions = {
@@ -6231,6 +6246,14 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					}),
 				);
 				({ session, modelFallbackMessage } = await awaitAbortable(sessionPromise));
+				if (options.subagentAdmissionController) {
+					finishAdmissionLaunch = bindSessionAdmission(
+						session,
+						options.subagentAdmissionController,
+						{ id, agent: agent.name, modelRole, pinned: perCallModelGrants !== undefined },
+						{ run: options.subagentAdmission },
+					);
+				}
 				// Stash the sibling family candidate once the child session exists,
 				// independent of its initial model, so a later model change (retry
 				// fallback, model switch) still finds it. Consumption is gated per
@@ -6320,6 +6343,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					sessionStorage: sessionManager.getStorage(),
 					spec: sessionSpec,
 					perCallModel: perCallModelGrants !== undefined,
+					admissionController: options.subagentAdmissionController,
 					settings: captureSubagentSettings(settings, subagentSettings),
 					parentArtifactManager: options.parentArtifactManager,
 					keepTodo: prewalk !== undefined,
@@ -6706,6 +6730,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		const fallbackStatus: SubagentRunEnd =
 			signal?.aborted || runAborted || monitor.progress.status === "aborted" ? "aborted" : "failed";
 		lifecycle?.emitFallbackSettled(fallbackStatus, monitor.progress.description);
+		finishAdmissionLaunch?.();
 		// The result is published: messages held during the run get their own
 		// turns, unless the caller still has work to finish first.
 		if (releaseIrcWakes && options.deferIrcWakeRelease) options.deferIrcWakeRelease(releaseIrcWakes);

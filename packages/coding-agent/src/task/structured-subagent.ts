@@ -11,6 +11,7 @@ import { prompt, Snowflake } from "@oh-my-pi/pi-utils";
 import { shortenPath } from "../utils/render-utils";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
+	formatModelString,
 	resolveAgentModelSelection,
 	resolveConfiguredModelPatterns,
 	resolveExplicitModelRole,
@@ -67,6 +68,8 @@ import {
 	runIsolatedSubprocess,
 } from "./isolation-runner";
 import { AgentOutputManager } from "./output-manager";
+import { acquireSubagentAdmission, type EmitSubagentAdmission, type SubagentAdmissionRun } from "./subagent-admission";
+import type { DeferredSpawnPermit } from "./spawn-run";
 import type { PromptCacheFanoutMember } from "./prompt-cache-fanout";
 import { ovnfsWorkspace } from "./ovnfs";
 import { spawnRootSessionId } from "./root-session";
@@ -196,6 +199,13 @@ export interface StructuredSubagentRequest {
 	/** Workpool items accepted by the child yield tool during this turn. */
 	workPoolYieldItems?: WorkPoolYieldItem[];
 	signal?: AbortSignal;
+	/**
+	 * Native spawn permit to acquire after policy, the legacy spawn hook, id
+	 * reservation, and admission, and before any artifact lease or subprocess.
+	 * Present only for task spawns on sessions with an admission controller;
+	 * without it the task layer holds the permit up front.
+	 */
+	nativePermit?: DeferredSpawnPermit;
 	onProgress?: (progress: AgentProgress) => void;
 	/** See {@link ExecutorOptions.onToolResult}. */
 	onToolResult?: (result: SubagentToolResult) => void;
@@ -687,6 +697,72 @@ async function applySpawnHook(
 	return { ...policy, modelOverride: replacement, modelRoute: spawnResult.note };
 }
 
+/** Bare `provider/model-id` (no thinking effort) the policy patterns resolve to, or `""` when none can resolve. */
+function resolveBareAdmissionCandidate(request: StructuredSubagentRequest, patterns: string[] | undefined): string {
+	if (!patterns?.length) return "";
+	const registry = request.session.modelRegistry;
+	if (!registry) return "";
+	const available = registry.getAvailable("all");
+	if (!available?.length) return "";
+	const resolved = resolveModelOverride(patterns, { getAvailable: () => available }, request.session.settings);
+	return resolved.model ? formatModelString(resolved.model) : "";
+}
+
+/** A caller- or user-selected model the admission controller may only approve, never replace. */
+function isAdmissionPinned(request: StructuredSubagentRequest, policy: EffectiveSubagentPolicy): boolean {
+	return (
+		policy.perCallModelGrants !== undefined ||
+		request.model !== undefined ||
+		(policy.taggedModel !== undefined &&
+			policy.modelOverride?.length === 1 &&
+			policy.modelOverride[0] === policy.taggedModel)
+	);
+}
+
+/**
+ * Validate an admission alternate: one exact, chat, effort-free selector the
+ * native approval boundary already permits. Unchanged defaults are never
+ * revalidated here — preflight already approved them.
+ */
+function validateAdmissionAlternate(
+	request: StructuredSubagentRequest,
+	policy: EffectiveSubagentPolicy,
+	model: string,
+): void {
+	const registry = request.session.modelRegistry;
+	if (!registry) throw new StructuredSubagentError("preflight", "Cannot validate admission without a model registry.");
+	const available = registry.getAvailable("all");
+	const resolved = resolveModelOverride([model], { getAvailable: () => available }, request.session.settings, {
+		exactOnly: true,
+	});
+	if (!resolved.model || formatModelString(resolved.model) !== model || modelKind(resolved.model) !== "chat") {
+		throw new StructuredSubagentError(
+			"preflight",
+			`Admission requires an exact, available chat model, got ${JSON.stringify(model)}.`,
+		);
+	}
+	const grants: PerCallModelGrants = {
+		settings: request.session.settings,
+		agentName: policy.agentName,
+		agentModel: policy.agent.model,
+		agentSource: policy.agent.source,
+		parentModelPattern: policy.parentActiveModelPattern ?? request.session.getActiveModelString?.(),
+		matchPreferences: structuredClone(getModelMatchPreferences(request.session.settings.grantAuthority())),
+	};
+	try {
+		assertPerCallModelApproved(resolved.model, grants, registry);
+	} catch (error) {
+		if (error instanceof PerCallModelError) {
+			throw new StructuredSubagentError(
+				"preflight",
+				`Subagent admission selected an unapproved model ${JSON.stringify(model)}.`,
+				{ cause: error },
+			);
+		}
+		throw error;
+	}
+}
+
 /** Reserve a session-global agent id only after preflight has succeeded. */
 export async function reserveStructuredSubagentId(
 	session: ToolSession,
@@ -1066,9 +1142,15 @@ function describeSalvagedWork(result: SingleResult): string {
  * lease or child dispatch; callers keep responsibility for their result text.
  */
 export async function runStructuredSubagent(request: StructuredSubagentRequest): Promise<StructuredSubagentResult> {
-	const policy = await applySpawnHook(request, await resolveEffectiveSubagentPolicy(request));
-	const lease = await leaseArtifacts(request.session, request.invocationKind);
-	const temporaryHolds = lease.temporary ? holdTemporaryArtifacts(lease) : undefined;
+	const preHookPolicy = await resolveEffectiveSubagentPolicy(request);
+	let policy = await applySpawnHook(request, preHookPolicy);
+	let admissionRun: SubagentAdmissionRun | undefined;
+	let admissionEmit: EmitSubagentAdmission | undefined;
+	let dispatched = false;
+	let lease: ArtifactLease | undefined;
+	let temporaryHolds: TemporaryArtifactHolds | undefined;
+	let invokedAt = request.invokedAt;
+	let acquiredAt = request.acquiredAt;
 	let agentId: string | undefined;
 	let changesApplied: boolean | null = null;
 	let mergeSummary = "";
@@ -1094,8 +1176,73 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			label: request.identity?.label ?? (request.invocationKind === "eval" ? "EvalAgent" : undefined),
 		});
 		agentId = id;
+		// Admission, then the native permit, then artifacts and subprocess:
+		// nothing that holds resources or makes a request starts before the
+		// controller approves the real id and exact model.
+		admissionEmit = request.session.emitSubagentAdmission;
+		if (admissionEmit) {
+			const pinned = isAdmissionPinned(request, preHookPolicy);
+			const candidate = resolveBareAdmissionCandidate(request, policy.modelOverride);
+			if (
+				pinned &&
+				policy !== preHookPolicy &&
+				resolveBareAdmissionCandidate(request, preHookPolicy.modelOverride) !== candidate
+			) {
+				throw new StructuredSubagentError(
+					"preflight",
+					"`before_subagent_spawn` replaced the caller-selected model under admission control; refusing to dispatch the replacement silently.",
+				);
+			}
+			try {
+				admissionRun = await acquireSubagentAdmission(
+					admissionEmit,
+					{
+						phase: "spawn",
+						id,
+						agent: policy.agentName,
+						...(policy.modelRole !== undefined ? { modelRole: policy.modelRole } : {}),
+						model: candidate,
+						pinned,
+					},
+					request.signal,
+				);
+			} catch (error) {
+				if (request.signal?.aborted) throw error;
+				throw new StructuredSubagentError(
+					"preflight",
+					`Subagent admission denied ${id}: ${error instanceof Error ? error.message : String(error)}`,
+					{ cause: error },
+				);
+			}
+			if (admissionRun) {
+				if (admissionRun.model !== candidate) {
+					validateAdmissionAlternate(request, policy, admissionRun.model);
+					policy = {
+						...policy,
+						modelOverride: [admissionRun.model],
+						modelRole: undefined,
+						...(admissionRun.note !== undefined ? { modelRoute: admissionRun.note } : {}),
+					};
+				} else if (admissionRun.note !== undefined) {
+					policy = { ...policy, modelRoute: admissionRun.note };
+				}
+			}
+		}
+		if (request.nativePermit) {
+			const timing = await request.nativePermit.acquire();
+			invokedAt = timing.invokedAt;
+			acquiredAt = timing.acquiredAt;
+		}
+		lease = await leaseArtifacts(request.session, request.invocationKind);
+		temporaryHolds = lease.temporary ? holdTemporaryArtifacts(lease) : undefined;
 		await refreshSkillsForAutoload(request.session, policy.agent);
 		const baseOptions = buildExecutorOptions(request, policy, lease, id);
+		if (admissionEmit) baseOptions.subagentAdmissionController = admissionEmit;
+		if (admissionRun) baseOptions.subagentAdmission = admissionRun;
+		if (request.nativePermit) {
+			baseOptions.invokedAt = invokedAt;
+			baseOptions.acquiredAt = acquiredAt;
+		}
 		baseOptions.onCleanupDeferred = completion => {
 			deferredCleanup = completion;
 		};
@@ -1130,6 +1277,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 				: undefined;
 		let result: SingleResult;
 		try {
+			dispatched = true;
 			if (!isolationContext) {
 				result = await runSubprocess(baseOptions);
 				onSubprocessResult?.(result);
@@ -1209,8 +1357,8 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			policy,
 			mergeSummary,
 			changesApplied,
-			artifactsDir: lease.artifactsDir,
-			temporaryArtifacts: lease.temporary,
+			artifactsDir: lease!.artifactsDir,
+			temporaryArtifacts: lease!.temporary,
 		};
 	} catch (error) {
 		if (error instanceof StructuredSubagentError) throw error;
@@ -1223,31 +1371,55 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			{ cause: error, result: settled },
 		);
 	} finally {
-		promptCacheMember?.leave();
-		if (temporaryHolds) {
-			// Only an agent the lifecycle adopted still holds the lease; it releases it with the agent.
-			if (agentId === undefined || !AgentLifecycleManager.global().has(agentId)) {
-				await temporaryHolds.releaseAgent();
-			}
-			const shouldRetainArtifacts =
-				request.detached === true ||
-				retainSalvagedArtifact ||
-				(request.retainArtifacts && (completedSuccessfully || hasValidStructuredOutput)) ||
-				(policy.isIsolated && (!policy.applyChanges || changesApplied === false || requiresRecoveryArtifacts));
-			if (!shouldRetainArtifacts) {
-				if (deferredCleanup) {
-					trackLateCleanup(deferredCleanup.then(temporaryHolds.releaseResult), {
-						resource: "artifacts",
-						artifactsDir: lease.artifactsDir,
-					});
-				} else {
-					await temporaryHolds.releaseResult();
+		try {
+			promptCacheMember?.leave();
+			if (temporaryHolds) {
+				// Only an agent the lifecycle adopted still holds the lease; it releases it with the agent.
+				if (agentId === undefined || !AgentLifecycleManager.global().has(agentId)) {
+					await temporaryHolds.releaseAgent();
 				}
-			} else if (request.onArtifactsRetained) {
-				// Retained rather than cleaned up now: the caller (e.g. an async
-				// job body) owns disposing it once the retained handle is no
-				// longer needed, instead of it leaking for the process lifetime.
-				request.onArtifactsRetained(temporaryHolds.releaseResult);
+				const shouldRetainArtifacts =
+					request.detached === true ||
+					retainSalvagedArtifact ||
+					(request.retainArtifacts && (completedSuccessfully || hasValidStructuredOutput)) ||
+					(policy.isIsolated && (!policy.applyChanges || changesApplied === false || requiresRecoveryArtifacts));
+				if (!shouldRetainArtifacts) {
+					if (deferredCleanup) {
+						trackLateCleanup(deferredCleanup.then(temporaryHolds.releaseResult), {
+							resource: "artifacts",
+							artifactsDir: lease!.artifactsDir,
+						});
+					} else {
+						await temporaryHolds.releaseResult();
+					}
+				} else if (request.onArtifactsRetained) {
+					// Retained rather than cleaned up now: the caller (e.g. an async
+					// job body) owns disposing it once the retained handle is no
+					// longer needed, instead of it leaking for the process lifetime.
+					request.onArtifactsRetained(temporaryHolds.releaseResult);
+				}
+			}
+		} finally {
+			// Settle the admission grant at actual settlement, including
+			// startup and permit failures above. When cleanup was deferred,
+			// detach the settle behind it instead of blocking the permit's
+			// return; trackLateCleanup reports a settle failure safely.
+			if (admissionRun) {
+				if (deferredCleanup) {
+					const run = admissionRun;
+					trackLateCleanup(
+						deferredCleanup.then(
+							() => run.settle(),
+							() => run.settle(),
+						),
+						{
+							resource: "subagent-admission",
+							agentId,
+						},
+					);
+				} else {
+					await admissionRun.settle(dispatched ? "settled" : "cancelled");
+				}
 			}
 		}
 	}

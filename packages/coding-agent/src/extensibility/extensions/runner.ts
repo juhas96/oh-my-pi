@@ -115,6 +115,8 @@ import type {
 	RegisteredTool,
 	ResourcesDiscoverEvent,
 	ResourcesDiscoverResult,
+	SubagentAdmissionEvent,
+	SubagentAdmissionResult,
 	SessionBeforeBranchResult,
 	SessionBeforeCompactResult,
 	SessionBeforeShutdownResult,
@@ -513,6 +515,7 @@ type RunnerEmitEvent = Exclude<
 	| BeforeProviderRequestEvent
 	| AfterProviderResponseEvent
 	| BeforeAgentStartEvent
+	| SubagentAdmissionEvent
 	| ResourcesDiscoverEvent
 	| InputEvent
 >;
@@ -3242,5 +3245,46 @@ export class ExtensionRunner {
 		}
 
 		return chosen;
+	}
+
+	/**
+	 * Admission is a resource handoff, not a notification. Do not serialize it behind
+	 * other admissions or time it out. The caller races cancellation and needs even
+	 * a late response to return ownership of the grant to the controller.
+	 */
+	async emitSubagentAdmission(event: SubagentAdmissionEvent): Promise<SubagentAdmissionResult> {
+		let owner: Extension | undefined;
+		for (const ext of this.extensions) {
+			const handlers = ext.handlers.get(event.type);
+			if (!handlers?.length) continue;
+			if (owner || handlers.length !== 1) throw new Error("Expected a single subagent admission controller");
+			owner = ext;
+		}
+		if (!owner) throw new Error("No subagent admission controller registered");
+		event.signal.throwIfAborted();
+		const handler = owner.handlers.get(event.type)![0];
+		const ctx = this.createContext();
+		const context = createHandlerContext(ctx, this.#uiForOwner(ctx.ui, owner.resolvedPath), event.signal);
+		const scope: ToolRegistrationScope = { pending: new Set(), closed: false, signal: event.signal };
+		try {
+			return await this.runScoped(async () => {
+				try {
+					return (await this.#toolRegistrationScope.run(scope, () =>
+						handler(event, context),
+					)) as SubagentAdmissionResult;
+				} finally {
+					scope.closed = true;
+					// Registration errors are separate from the grant. Never lose a returned
+					// release callback because an unrelated tool failed to register.
+					await this.#flushToolRegistrations(scope.pending).catch(error => {
+						this.emitError({ extensionPath: owner.path, event: event.type, error: String(error) });
+					});
+				}
+			});
+		} catch (error) {
+			if (!event.signal.aborted)
+				this.emitError({ extensionPath: owner.path, event: event.type, error: String(error) });
+			throw error;
+		}
 	}
 }

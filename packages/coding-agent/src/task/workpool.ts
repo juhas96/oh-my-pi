@@ -424,6 +424,15 @@ export class WorkPool {
 						});
 					}
 				} catch (error) {
+					// Cancellation during admission has no child session to return an aborted result.
+					if (signal.aborted) {
+						return this.#settleTurn(agent, batch, {
+							exitCode: 1,
+							output: "",
+							aborted: true,
+							abortReason: "Cancelled",
+						});
+					}
 					const output = error instanceof Error ? error.message : String(error);
 					return this.#settleTurn(agent, batch, { exitCode: 1, output, error: output });
 				}

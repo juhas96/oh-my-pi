@@ -17,7 +17,11 @@ import { parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolv
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { BeforeSubagentSpawnEvent } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type {
+	BeforeSubagentSpawnEvent,
+	SubagentAdmissionEvent,
+	SubagentAdmissionResult,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import {
 	artifactsDirsFromRegistry,
 	resetRegisteredArtifactDirsForTests,
@@ -757,28 +761,27 @@ describe("structured subagent artifacts and results", () => {
 		expect((await settle()).result).not.toHaveProperty("structuredOutput");
 	});
 
-	it("unregisters and removes a temporary lease when output ID allocation or plan loading fails", async () => {
+	it("leaves no temporary lease if ID allocation fails before dispatch", async () => {
 		mockDiscovery();
-		const remove = vi.spyOn(fs, "rm");
-		const expectLeaseRemoved = async (run: Promise<unknown>, message: string) => {
-			remove.mockClear();
-			await expect(run).rejects.toThrow(`Subagent execution failed: ${message}`);
-			const artifactsDir = remove.mock.calls[0]?.[0];
-			expect(typeof artifactsDir).toBe("string");
-			expect(artifactsDirsFromRegistry()).toEqual([]);
-			await expect(fs.stat(artifactsDir as string)).rejects.toThrow();
-		};
-
 		const failingSession = session();
 		failingSession.agentOutputManager = {
 			allocate: async () => {
 				throw new Error("allocate failed");
 			},
 		} as unknown as ToolSession["agentOutputManager"];
-		await expectLeaseRemoved(runStructuredSubagent(request({ session: failingSession })), "allocate failed");
+		await expect(runStructuredSubagent(request({ session: failingSession }))).rejects.toThrow("allocate failed");
+		expect(artifactsDirsFromRegistry()).toEqual([]);
+	});
 
+	it("unregisters and removes the temporary lease when plan loading fails", async () => {
+		mockDiscovery();
+		const remove = vi.spyOn(fs, "rm");
 		vi.spyOn(planHandoff, "loadOverallPlanReference").mockRejectedValue(new Error("plan unavailable"));
-		await expectLeaseRemoved(runStructuredSubagent(request()), "plan unavailable");
+		await expect(runStructuredSubagent(request())).rejects.toThrow("Subagent execution failed: plan unavailable");
+		const artifactsDir = remove.mock.calls[0]?.[0];
+		expect(typeof artifactsDir).toBe("string");
+		expect(artifactsDirsFromRegistry()).toEqual([]);
+		await expect(fs.stat(artifactsDir as string)).rejects.toThrow();
 	});
 
 	it("persists nested patch text in the recovery hint, or names why it could not", async () => {
@@ -981,6 +984,175 @@ describe("per-call model preflight", () => {
 		await expect(resolveEffectiveSubagentPolicy(call)).rejects.toThrow(
 			'Per-call model mock/target is not approved for agent "worker"',
 		);
+	});
+});
+
+describe("subagent admission (pre-permit)", () => {
+	const target = createMockModel({ id: "target" });
+	const alt = createMockModel({ id: "alt" });
+	const painter = { ...createMockModel({ id: "painter" }), kind: "image" as const };
+	const registry = (available: readonly unknown[] = [target, alt]) =>
+		({
+			getAll: () => [target, alt, painter],
+			getAvailable: () => [...available],
+			isBackgroundRefreshPending: () => false,
+		}) as unknown as ToolSession["modelRegistry"];
+
+	/** Session with a controller; `emit` decides per event and records every typed event it saw. */
+	function admissionSession(
+		handler: (event: SubagentAdmissionEvent) => SubagentAdmissionResult | Promise<SubagentAdmissionResult>,
+		config: Config = {},
+		available: readonly unknown[] = [target, alt],
+	): { parent: ToolSession; events: SubagentAdmissionEvent[]; emit: ToolSession["emitSubagentAdmission"] } {
+		const parent = session({ config });
+		const events: SubagentAdmissionEvent[] = [];
+		const emit = (async (event: SubagentAdmissionEvent) => {
+			events.push(event);
+			return handler(event);
+		}) as ToolSession["emitSubagentAdmission"];
+		Object.assign(parent, {
+			emitSubagentAdmission: emit,
+			getActiveModelString: () => "mock/parent",
+			modelRegistry: registry(available),
+		});
+		return { parent, events, emit };
+	}
+
+	const admit = (model: string, note?: string, releases: { reason: string }[] = []) => ({
+		action: "admit" as const,
+		...(model ? { model } : {}),
+		...(note ? { note } : {}),
+		release: (reason: string) => {
+			releases.push({ reason });
+		},
+	});
+
+	it("passes through on explicit pass, reporting the real id and bare exact model, without revalidating the default", async () => {
+		mockDiscovery({ ...AGENT, model: ["mock/target"] });
+		const { parent, events, emit } = admissionSession(() => ({ action: "pass" }));
+		const dispatched = captureDispatch();
+
+		// Frontend preflight stays side-effect free: the controller is consulted only at dispatch.
+		await resolveEffectiveSubagentPolicy(request({ session: parent, identity: { id: "AdmWorker" } }));
+		expect(events).toEqual([]);
+
+		await runStructuredSubagent(request({ session: parent, identity: { id: "AdmWorker" }, effort: "hi" }));
+		expect(events).toHaveLength(1);
+		expect(events[0]).toMatchObject({
+			type: "subagent_admission",
+			phase: "spawn",
+			id: "AdmWorker",
+			agent: "worker",
+			model: "mock/target",
+			pinned: false,
+		});
+		expect(events[0]).not.toHaveProperty("prompt");
+		expect(dispatched[0]).toMatchObject({ id: "AdmWorker", modelOverride: ["mock/target"] });
+		expect(dispatched[0]?.subagentAdmission).toBeUndefined();
+		expect(dispatched[0]?.subagentAdmissionController).toBe(emit);
+	});
+
+	it("dispatches an allowed alternate on an automatic spawn and settles its grant once", async () => {
+		mockDiscovery({ ...AGENT, model: ["mock/target"] });
+		const releases: { reason: string }[] = [];
+		const { parent, events } = admissionSession(() => admit("mock/alt", "pool", releases), {
+			modelRoles: { review: "mock/alt" },
+		});
+		const dispatched = captureDispatch();
+
+		await runStructuredSubagent(request({ session: parent, identity: { id: "AltWorker" } }));
+
+		expect(events[0]).toMatchObject({ model: "mock/target", pinned: false });
+		expect(dispatched[0]).toMatchObject({ modelOverride: ["mock/alt"], modelRoute: "pool", pinnedModel: false });
+		expect(dispatched[0]?.subagentAdmission).toMatchObject({ model: "mock/alt" });
+		expect(releases).toEqual([{ reason: "settled" }]);
+	});
+
+	it("fails visibly on a block before leasing or dispatching", async () => {
+		mockDiscovery({ ...AGENT, model: ["mock/target"] });
+		const { parent } = admissionSession(() => ({ action: "block", reason: "pool exhausted" }));
+		const dispatch = vi.spyOn(executorModule, "runSubprocess");
+
+		const error = await runStructuredSubagent(request({ session: parent })).catch((cause: unknown) => cause);
+		expect(error).toBeInstanceOf(StructuredSubagentError);
+		expect(error).toMatchObject({ kind: "preflight", message: expect.stringContaining("pool exhausted") });
+		expect(dispatch).not.toHaveBeenCalled();
+		expect(artifactsDirsFromRegistry()).toEqual([]);
+	});
+
+	it("never substitutes a per-call pin, even for an available alternate", async () => {
+		mockDiscovery({ ...AGENT, model: ["mock/target"] });
+		const releases: { reason: string }[] = [];
+		const { parent, events } = admissionSession(() => admit("mock/alt", undefined, releases), {
+			"task.perCallModel": "on",
+			modelRoles: { review: "mock/target" },
+		});
+		const dispatch = vi.spyOn(executorModule, "runSubprocess");
+
+		const error = await runStructuredSubagent(request({ session: parent, perCallModel: "mock/target:high" })).catch(
+			(cause: unknown) => cause,
+		);
+		expect(error).toBeInstanceOf(StructuredSubagentError);
+		expect(events[0]).toMatchObject({ model: "mock/target", pinned: true });
+		expect(dispatch).not.toHaveBeenCalled();
+		// The discarded grant is released by the admission gate itself, not settled by the launcher.
+		expect(releases).toEqual([{ reason: "cancelled" }]);
+	});
+
+	it("rejects an unapproved automatic alternate instead of quietly substituting it", async () => {
+		mockDiscovery({ ...AGENT, model: ["mock/target"] });
+		const releases: { reason: string }[] = [];
+		const { parent } = admissionSession(() => admit("mock/alt", undefined, releases), { modelRoles: {} });
+		const dispatch = vi.spyOn(executorModule, "runSubprocess");
+
+		const error = await runStructuredSubagent(request({ session: parent })).catch((cause: unknown) => cause);
+		expect(error).toBeInstanceOf(StructuredSubagentError);
+		expect(error).toMatchObject({ kind: "preflight" });
+		expect(dispatch).not.toHaveBeenCalled();
+		expect(releases).toEqual([{ reason: "cancelled" }]);
+	});
+
+	it("acquires the native permit after admission and before dispatch", async () => {
+		mockDiscovery({ ...AGENT, model: ["mock/target"] });
+		const order: string[] = [];
+		const { parent } = admissionSession(() => {
+			order.push("admission");
+			return { action: "pass" };
+		});
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			order.push("dispatch");
+			return { ...result(), id: options.id };
+		});
+		const nativePermit = {
+			acquire: async () => {
+				order.push("permit");
+				return { invokedAt: 10, acquiredAt: 20 };
+			},
+		};
+
+		await runStructuredSubagent(request({ session: parent, nativePermit }));
+
+		expect(order).toEqual(["admission", "permit", "dispatch"]);
+	});
+
+	it("settles an admitted grant when the native permit acquire fails", async () => {
+		mockDiscovery({ ...AGENT, model: ["mock/target"] });
+		const releases: { reason: string }[] = [];
+		const { parent } = admissionSession(() => admit("mock/alt", undefined, releases), {
+			modelRoles: { review: "mock/alt" },
+		});
+		const dispatch = vi.spyOn(executorModule, "runSubprocess");
+		const nativePermit = {
+			acquire: async () => {
+				throw new Error("semaphore closed");
+			},
+		};
+
+		await expect(runStructuredSubagent(request({ session: parent, nativePermit }))).rejects.toThrow(
+			"semaphore closed",
+		);
+		expect(dispatch).not.toHaveBeenCalled();
+		expect(releases).toEqual([{ reason: "cancelled" }]);
 	});
 });
 

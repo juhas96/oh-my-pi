@@ -1520,6 +1520,49 @@ export interface BeforeSubagentSpawnEvent {
 	itemIndex?: number;
 }
 
+/**
+ * Admission gate for a subagent run. Fired in the owning session before any
+ * native work starts (first inference for `spawn`/`resume`, first request on
+ * a changed destination for `transfer`); exactly one handler must decide.
+ * `id` is the native worker id and `runId` is opaque, stable across a
+ * transfer and fresh on resume. `model` is the exact `provider/model-id`
+ * without thinking effort, or `''` only when no candidate resolved for an
+ * initial spawn. No prompt is included. The handler may wait indefinitely
+ * (no handler budget); `signal` cancels the wait.
+ */
+export interface SubagentAdmissionEvent {
+	type: "subagent_admission";
+	phase: "spawn" | "resume" | "transfer";
+	id: string;
+	runId: string;
+	agent: string;
+	modelRole?: string;
+	model: string;
+	pinned: boolean;
+	signal: AbortSignal;
+}
+
+/** Why a returned admission grant is being released. */
+export type SubagentAdmissionReleaseReason = "settled" | "transfer" | "cancelled";
+
+/**
+ * Decision for a {@link SubagentAdmissionEvent}. `pass` is explicit and
+ * grants nothing. `admit` returns a grant whose `release` callback must be
+ * invoked exactly once at settlement, before a transfer, or when the grant
+ * is discarded before use. Only an unpinned initial spawn may select a
+ * different model; pinned requests, resumes and transfers may only approve
+ * the requested model.
+ */
+export type SubagentAdmissionResult =
+	| { action: "pass" }
+	| { action: "block"; reason: string }
+	| {
+			action: "admit";
+			model?: string;
+			note?: string;
+			release: (reason: SubagentAdmissionReleaseReason) => void | Promise<void>;
+	  };
+
 export type {
 	AgentEndEvent,
 	AgentStartEvent,
@@ -1987,6 +2030,7 @@ export type ExtensionEvent =
 	| AfterProviderResponseEvent
 	| BeforeAgentStartEvent
 	| BeforeSubagentSpawnEvent
+	| SubagentAdmissionEvent
 	| AgentStartEvent
 	| AgentEndEvent
 	| SessionStopEvent
@@ -2272,6 +2316,7 @@ export interface ExtensionAPI {
 		event: "before_subagent_spawn",
 		handler: ExtensionHandler<BeforeSubagentSpawnEvent, BeforeSubagentSpawnEventResult>,
 	): void;
+	on(event: "subagent_admission", handler: ExtensionHandler<SubagentAdmissionEvent, SubagentAdmissionResult>): void;
 	on(event: "agent_start", handler: ExtensionHandler<AgentStartEvent>): void;
 	on(event: "agent_end", handler: ExtensionHandler<AgentEndEvent>): void;
 	on(event: "session_stop", handler: ExtensionHandler<SessionStopEvent, SessionStopEventResult>): void;

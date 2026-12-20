@@ -65,7 +65,7 @@ import {
 	StructuredSubagentError,
 	type StructuredSubagentRequest,
 } from "./structured-subagent";
-import { type SpawnPermit, SpawnRun } from "./spawn-run";
+import { type SpawnPermit, SpawnRun, type SpawnRunBody } from "./spawn-run";
 import { type TaskLauncher, TaskLaunchSession } from "./speculative-launch";
 import type { TextTap } from "../job-widgets/text-tap";
 import type { SubagentToolResult, WakeJobUpdate } from "./executor";
@@ -1065,9 +1065,13 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					spawn.detached ? run.onArtifactsRetained : undefined,
 					run.tools,
 					onWakeJob,
+					run.nativePermit,
 				),
 			{ agentId, detached: spawn.detached },
 			agentId ? () => this.#retireDiscarded(agentId) : undefined,
+			// With an admission controller the native permit waits for policy,
+			// the legacy hook, the real id, and admission inside the run.
+			{ deferPermit: this.session.emitSubagentAdmission !== undefined },
 		);
 	}
 
@@ -1746,14 +1750,32 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					() => true,
 					() => false,
 				);
-				if (!permitHeld || runSignal.aborted) {
-					progress.status = "aborted";
-					// Publish the aborted card before throwing: nothing else settles a run that never started.
-					await reportProgress(
-						`Aborted background task ${agentId} before execution`,
-						buildDetails() as unknown as Record<string, unknown>,
-					);
-					throw new Error("Aborted before execution");
+				if (!permitHeld) {
+					if (runSignal.aborted) {
+						progress.status = "aborted";
+						// Publish the aborted card before throwing: nothing else settles a run that never started.
+						await reportProgress(
+							`Aborted background task ${agentId} before execution`,
+							buildDetails() as unknown as Record<string, unknown>,
+						);
+						throw new Error("Aborted before execution");
+					}
+					// A deferred run whose body failed before the native permit
+					// (policy/admission) settles `started` without a permit; its
+					// result carries the visible failure, so settle as failed,
+					// not aborted. A non-error result falls through to the
+					// normal handling below.
+					const settled = await activeRun.result;
+					if (settled.isError) {
+						progress.status = "failed";
+						progress.durationMs = Math.max(0, Date.now() - startedAt);
+						await reportProgress(
+							`Background task ${agentId} failed.`,
+							buildDetails() as unknown as Record<string, unknown>,
+						);
+						const finalText = settled.content.find(part => part.type === "text")?.text ?? "(no output)";
+						throw new TaskJobError(finalText);
+					}
 				}
 				try {
 					markRunning();
@@ -1973,9 +1995,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				});
 				try {
 					await run.started;
-				} catch (error) {
+				} catch {
+					// A deferred run settles `started` when its body fails before
+					// the native permit (policy/admission); its result still
+					// carries the visible failure, unlike an abort, which has none.
 					if (workerSignal.aborted) return undefined;
-					throw error;
 				}
 				return await run.result;
 			},
@@ -2015,6 +2039,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		onArtifactsRetained?: (cleanup: () => Promise<void>) => void,
 		tools?: TextTap,
 		onWakeJob?: (update: WakeJobUpdate) => void,
+		nativePermit?: SpawnRunBody["nativePermit"],
 	): Promise<AgentToolResult<TaskToolDetails>> {
 		const startTime = Date.now();
 		const assignment = spawnAssignment(params);
@@ -2055,6 +2080,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				...(onArtifactsRetained ? { onArtifactsRetained } : {}),
 				invokedAt: launchTiming?.invokedAt,
 				acquiredAt: launchTiming?.acquiredAt,
+				...(nativePermit ? { nativePermit } : {}),
 				...this.#sessionRunParams(params),
 				signal,
 				...(tools ? { onToolResult: (result: SubagentToolResult) => appendToolResult(tools, result) } : {}),
