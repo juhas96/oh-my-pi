@@ -1112,6 +1112,181 @@ describe("subagent admission (pre-permit)", () => {
 		expect(releases).toEqual([{ reason: "cancelled" }]);
 	});
 
+	it("exposes a spawn-only canSelect eligibility query for the native candidate set", async () => {
+		mockDiscovery({ ...AGENT, model: ["mock/target"] });
+		const queried: Record<string, boolean | undefined> = {};
+		const { parent } = admissionSession(
+			event => {
+				queried["mock/target"] = event.canSelect?.("mock/target");
+				queried["mock/alt"] = event.canSelect?.("mock/alt");
+				queried["mock/missing"] = event.canSelect?.("mock/missing");
+				return { action: "pass" };
+			},
+			{
+				modelRoles: { review: "mock/alt" },
+			},
+		);
+		const dispatched = captureDispatch();
+
+		await runStructuredSubagent(request({ session: parent }));
+
+		expect(queried).toEqual({ "mock/target": true, "mock/alt": true, "mock/missing": false });
+		expect(dispatched).toHaveLength(1);
+	});
+
+	it("skips denied pool members via canSelect and dispatches the first permitted alternate", async () => {
+		mockDiscovery({ ...AGENT, model: ["mock/target"] });
+		const queried: string[] = [];
+		const releases: { reason: string }[] = [];
+		const { parent } = admissionSession(
+			event => {
+				// A non-chat member ahead of the permitted one is denied, not dispatched.
+				queried.push("mock/painter");
+				const painterOk = event.canSelect?.("mock/painter");
+				queried.push("mock/alt");
+				const altOk = event.canSelect?.("mock/alt");
+				if (painterOk || !altOk) return { action: "pass" };
+				return admit("mock/alt", "pool", releases);
+			},
+			{
+				modelRoles: { review: "mock/alt" },
+			},
+			[target, alt, painter],
+		);
+		const dispatched = captureDispatch();
+
+		await runStructuredSubagent(request({ session: parent, identity: { id: "MixedWorker" } }));
+
+		expect(queried).toEqual(["mock/painter", "mock/alt"]);
+		expect(dispatched[0]).toMatchObject({ id: "MixedWorker", modelOverride: ["mock/alt"], modelRoute: "pool" });
+		expect(releases).toEqual([{ reason: "settled" }]);
+	});
+
+	it("rejects a non-chat or missing alternate through canSelect without dispatching it", async () => {
+		mockDiscovery({ ...AGENT, model: ["mock/target"] });
+		const queried: Record<string, boolean | undefined> = {};
+		const { parent } = admissionSession(
+			event => {
+				queried["mock/target"] = event.canSelect?.("mock/target");
+				queried["mock/painter"] = event.canSelect?.("mock/painter");
+				queried["mock/missing"] = event.canSelect?.("mock/missing");
+				return { action: "pass" };
+			},
+			{},
+			[target, alt, painter],
+		);
+		const dispatched = captureDispatch();
+
+		await runStructuredSubagent(request({ session: parent }));
+
+		expect(queried).toEqual({ "mock/target": true, "mock/painter": false, "mock/missing": false });
+		expect(dispatched[0]).toMatchObject({ modelOverride: ["mock/target"] });
+	});
+
+	it("restricts canSelect on a pin to the exact selected model", async () => {
+		mockDiscovery({ ...AGENT, model: ["mock/target"] });
+		const queried: Record<string, boolean | undefined> = {};
+		const { parent } = admissionSession(
+			event => {
+				queried["mock/target"] = event.canSelect?.("mock/target");
+				queried["mock/alt"] = event.canSelect?.("mock/alt");
+				return { action: "pass" };
+			},
+			{
+				"task.perCallModel": "on",
+				modelRoles: { review: "mock/alt" },
+			},
+		);
+		const dispatched = captureDispatch();
+
+		await runStructuredSubagent(request({ session: parent, perCallModel: "mock/target:high" }));
+
+		expect(queried).toEqual({ "mock/target": true, "mock/alt": false });
+		expect(dispatched[0]).toMatchObject({ modelOverride: ["mock/target:high"] });
+	});
+
+	it("rejects an alternate the controller admits after canSelect denied it, without dispatch or permit", async () => {
+		mockDiscovery({ ...AGENT, model: ["mock/target"] });
+		const releases: { reason: string }[] = [];
+		const queried: Record<string, boolean | undefined> = {};
+		const { parent } = admissionSession(
+			event => {
+				queried["mock/alt"] = event.canSelect?.("mock/alt");
+				// Deliberately disregard the denial and grant anyway.
+				return admit("mock/alt", undefined, releases);
+			},
+			{ modelRoles: {} },
+		);
+		const dispatch = vi.spyOn(executorModule, "runSubprocess");
+		let permits = 0;
+		const nativePermit = {
+			acquire: async () => {
+				permits += 1;
+				return { invokedAt: 10, acquiredAt: 20 };
+			},
+		};
+
+		const error = await runStructuredSubagent(request({ session: parent, nativePermit })).catch(
+			(cause: unknown) => cause,
+		);
+
+		expect(queried).toEqual({ "mock/alt": false });
+		expect(error).toBeInstanceOf(StructuredSubagentError);
+		expect(error).toMatchObject({ kind: "preflight" });
+		expect(dispatch).not.toHaveBeenCalled();
+		expect(permits).toBe(0);
+		expect(releases).toEqual([{ reason: "cancelled" }]);
+	});
+
+	it("rejects an alternate whose approval is narrowed while the grant is pending", async () => {
+		mockDiscovery({ ...AGENT, model: ["mock/target"] });
+		const releases: { reason: string }[] = [];
+		const queried: boolean[] = [];
+		const { parent } = admissionSession(
+			event => {
+				queried.push(event.canSelect?.("mock/alt") ?? false);
+				// Approval narrows before the grant is returned; final validation must re-check.
+				parent.settings.setModelRole("review", undefined);
+				queried.push(event.canSelect?.("mock/alt") ?? false);
+				return admit("mock/alt", undefined, releases);
+			},
+			{
+				modelRoles: { review: "mock/alt" },
+			},
+		);
+		const dispatch = vi.spyOn(executorModule, "runSubprocess");
+
+		const error = await runStructuredSubagent(request({ session: parent })).catch((cause: unknown) => cause);
+
+		expect(queried).toEqual([true, false]);
+		expect(error).toBeInstanceOf(StructuredSubagentError);
+		expect(error).toMatchObject({ kind: "preflight" });
+		expect(dispatch).not.toHaveBeenCalled();
+		expect(releases).toEqual([{ reason: "cancelled" }]);
+	});
+
+	it("answers canSelect('') false when no native candidate resolved", async () => {
+		mockDiscovery({ ...AGENT });
+		const queried: Record<string, boolean | undefined> = {};
+		const { parent, events } = admissionSession(
+			event => {
+				queried[""] = event.canSelect?.("");
+				queried["mock/alt"] = event.canSelect?.("mock/alt");
+				return { action: "pass" };
+			},
+			{
+				modelRoles: { review: "mock/alt" },
+			},
+		);
+		const dispatched = captureDispatch();
+
+		await runStructuredSubagent(request({ session: parent }));
+
+		expect(events[0]).toMatchObject({ model: "" });
+		expect(queried).toEqual({ "": false, "mock/alt": true });
+		expect(dispatched).toHaveLength(1);
+	});
+
 	it("acquires the native permit after admission and before dispatch", async () => {
 		mockDiscovery({ ...AGENT, model: ["mock/target"] });
 		const order: string[] = [];

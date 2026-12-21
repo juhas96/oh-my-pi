@@ -763,6 +763,32 @@ function validateAdmissionAlternate(
 	}
 }
 
+/**
+ * Eligibility query for an initial spawn, reusing
+ * {@link validateAdmissionAlternate} as the single native approval source.
+ * Read-only: it never mutates the selection. An unchanged nonempty candidate
+ * is already approved by preflight; a pinned spawn may only keep its
+ * candidate; every other selector must pass alternate validation.
+ */
+function admissionCanSelect(
+	request: StructuredSubagentRequest,
+	policy: EffectiveSubagentPolicy,
+	candidate: string,
+	pinned: boolean,
+): (model: string) => boolean {
+	return model => {
+		if (model === candidate) return candidate !== "";
+		if (pinned) return false;
+		try {
+			validateAdmissionAlternate(request, policy, model);
+			return true;
+		} catch (error) {
+			if (error instanceof StructuredSubagentError) return false;
+			throw error;
+		}
+	};
+}
+
 /** Reserve a session-global agent id only after preflight has succeeded. */
 export async function reserveStructuredSubagentId(
 	session: ToolSession,
@@ -1203,6 +1229,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 						...(policy.modelRole !== undefined ? { modelRole: policy.modelRole } : {}),
 						model: candidate,
 						pinned,
+						canSelect: admissionCanSelect(request, policy, candidate, pinned),
 					},
 					request.signal,
 				);

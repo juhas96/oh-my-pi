@@ -1539,6 +1539,16 @@ export interface SubagentAdmissionEvent {
 	modelRole?: string;
 	model: string;
 	pinned: boolean;
+	/**
+	 * Present only on an initial spawn (`phase: "spawn"`). Answers, for this
+	 * spawn only, whether the native approval boundary permits the exact
+	 * `provider/model-id` selector. Read-only: it never changes the selected
+	 * model or reserves capacity. The unchanged native candidate answers
+	 * `true` when nonempty; a pinned spawn answers `true` only for that
+	 * candidate. A granted alternate is revalidated natively after the
+	 * decision, so a `true` answer is not authoritative.
+	 */
+	canSelect?: (model: string) => boolean;
 	signal: AbortSignal;
 }
 

@@ -4,7 +4,7 @@ import { throwIfAborted, ToolAbortError } from "../tools/tool-errors";
 
 export type EmitSubagentAdmission = (event: SubagentAdmissionEvent) => Promise<SubagentAdmissionResult>;
 type Grant = Extract<SubagentAdmissionResult, { action: "admit" }>;
-type AdmissionInput = Pick<SubagentAdmissionEvent, "id" | "agent" | "modelRole" | "model" | "pinned"> & {
+type AdmissionInput = Pick<SubagentAdmissionEvent, "id" | "agent" | "modelRole" | "model" | "pinned" | "canSelect"> & {
 	phase: "spawn" | "resume";
 };
 
@@ -86,10 +86,14 @@ export async function acquireSubagentAdmission(
 	input: AdmissionInput,
 	signal?: AbortSignal,
 ): Promise<SubagentAdmissionRun | undefined> {
+	const { canSelect, ...rest } = input;
 	const event: SubagentAdmissionEvent = {
-		...input,
+		...rest,
 		type: "subagent_admission",
 		runId: crypto.randomUUID(),
+		// The eligibility query is bound to an initial spawn; never carry it
+		// into a resume or a transfer decision.
+		...(canSelect && input.phase === "spawn" ? { canSelect } : {}),
 		signal: signal ?? new AbortController().signal,
 	};
 	let grant = await decide(emit, event);
@@ -111,8 +115,12 @@ export async function acquireSubagentAdmission(
 			transfer = (async () => {
 				await previous.release("transfer");
 				grant = await decide(emit, {
-					...event,
+					type: event.type,
 					phase: "transfer",
+					id: event.id,
+					runId: event.runId,
+					agent: event.agent,
+					...(event.modelRole !== undefined ? { modelRole: event.modelRole } : {}),
 					model,
 					pinned: true,
 					signal: requestSignal ?? event.signal,

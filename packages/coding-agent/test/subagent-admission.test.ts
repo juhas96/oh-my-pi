@@ -87,6 +87,44 @@ describe("acquireSubagentAdmission", () => {
 		await expect(acquireSubagentAdmission(async () => ({ action: "block" }) as never, input)).rejects.toThrow();
 	});
 
+	it("exposes canSelect only on an initial spawn, never on resume or transfer", async () => {
+		const canSelect = (model: string) => model === "openai/gpt-5";
+		const spawnEvents: SubagentAdmissionEvent[] = [];
+		const spawnRun = await acquireSubagentAdmission(
+			async event => {
+				spawnEvents.push(event);
+				return { action: "pass" };
+			},
+			{ ...input, canSelect },
+		);
+		expect(spawnRun).toBeUndefined();
+		expect(spawnEvents[0].canSelect).toBe(canSelect);
+
+		const resumeEvents: SubagentAdmissionEvent[] = [];
+		await acquireSubagentAdmission(
+			async event => {
+				resumeEvents.push(event);
+				return { action: "pass" };
+			},
+			{ ...input, phase: "resume", canSelect },
+		);
+		expect("canSelect" in resumeEvents[0]).toBe(false);
+
+		const transferEvents: SubagentAdmissionEvent[] = [];
+		const run = await acquireSubagentAdmission(
+			async event => {
+				transferEvents.push(event);
+				return admit([], { model: event.model });
+			},
+			{ ...input, canSelect },
+		);
+		await run?.beforeRequest("anthropic/claude-sonnet-4-5");
+		expect(transferEvents[0].canSelect).toBe(canSelect);
+		expect("canSelect" in transferEvents[1]).toBe(false);
+		expect(transferEvents[1]).toMatchObject({ phase: "transfer", model: "anthropic/claude-sonnet-4-5" });
+		await run?.settle();
+	});
+
 	it("rejects a model change for a pinned spawn and releases the discarded grant", async () => {
 		const releases: ReleaseRecord[] = [];
 		await expect(
