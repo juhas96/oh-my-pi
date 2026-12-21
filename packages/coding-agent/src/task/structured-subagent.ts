@@ -20,6 +20,7 @@ import {
 } from "../config/model-resolver";
 import { type OAuthAccountPools, validateAgentAccountPools } from "../config/account-pools";
 import { type CacheRetentionSettingValue, validateAgentCacheRetentionOverrides } from "../config/cache-retention";
+import { cfgOffline } from "../config/auxiliary-model-policy";
 import {
 	type CompactionThresholdPair,
 	validateAgentCompactionThresholdOverrides,
@@ -741,12 +742,27 @@ function validateAdmissionAlternate(
 			`Admission requires an exact, available chat model, got ${JSON.stringify(model)}.`,
 		);
 	}
+	const parentModelPattern = policy.parentActiveModelPattern ?? request.session.getActiveModelString?.();
+	// Match the executor's offline restriction before it can substitute the parent.
+	if (cfgOffline.get(request.session.settings)) {
+		const parentProvider =
+			request.session.getActiveModel?.()?.provider ??
+			(parentModelPattern
+				? resolveModelOverride([parentModelPattern], registry, request.session.settings).model?.provider
+				: undefined);
+		if (resolved.model.provider !== parentProvider) {
+			throw new StructuredSubagentError(
+				"preflight",
+				`Offline mode restricts subagent admission to the active parent provider, got ${JSON.stringify(model)}.`,
+			);
+		}
+	}
 	const grants: PerCallModelGrants = {
 		settings: request.session.settings,
 		agentName: policy.agentName,
 		agentModel: policy.agent.model,
 		agentSource: policy.agent.source,
-		parentModelPattern: policy.parentActiveModelPattern ?? request.session.getActiveModelString?.(),
+		parentModelPattern,
 		matchPreferences: structuredClone(getModelMatchPreferences(request.session.settings.grantAuthority())),
 	};
 	try {

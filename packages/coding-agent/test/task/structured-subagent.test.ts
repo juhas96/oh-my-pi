@@ -990,6 +990,7 @@ describe("per-call model preflight", () => {
 describe("subagent admission (pre-permit)", () => {
 	const target = createMockModel({ id: "target" });
 	const alt = createMockModel({ id: "alt" });
+	const cross = createMockModel({ id: "cross", provider: "other" });
 	const painter = { ...createMockModel({ id: "painter" }), kind: "image" as const };
 	const registry = (available: readonly unknown[] = [target, alt]) =>
 		({
@@ -1203,6 +1204,73 @@ describe("subagent admission (pre-permit)", () => {
 
 		expect(queried).toEqual({ "mock/target": true, "mock/alt": false });
 		expect(dispatched[0]).toMatchObject({ modelOverride: ["mock/target:high"] });
+	});
+
+	it("rejects a cross-provider alternate in offline mode, before selection and after a disregarded grant", async () => {
+		mockDiscovery({ ...AGENT, model: ["mock/target"] });
+		const releases: { reason: string }[] = [];
+		const queried: Record<string, boolean | undefined> = {};
+		const { parent } = admissionSession(
+			event => {
+				queried["mock/alt"] = event.canSelect?.("mock/alt");
+				queried["other/cross"] = event.canSelect?.("other/cross");
+				// Deliberately disregard the denial and grant anyway.
+				return admit("other/cross", undefined, releases);
+			},
+			{
+				"models.offline": true,
+				modelRoles: { review: "other/cross", backup: "mock/alt" },
+			},
+			[target, alt, cross],
+		);
+		// Native identity: the parent is active on the mock provider.
+		Object.assign(parent, { getActiveModel: () => target });
+		const dispatch = vi.spyOn(executorModule, "runSubprocess");
+
+		const error = await runStructuredSubagent(request({ session: parent })).catch((cause: unknown) => cause);
+
+		expect(queried).toEqual({ "mock/alt": true, "other/cross": false });
+		expect(error).toBeInstanceOf(StructuredSubagentError);
+		expect(error).toMatchObject({ kind: "preflight" });
+		expect(dispatch).not.toHaveBeenCalled();
+		expect(releases).toEqual([{ reason: "cancelled" }]);
+	});
+
+	it("accepts an offline alternate on the provider resolved from the parent's model pattern alone", async () => {
+		mockDiscovery({ ...AGENT, model: ["mock/target"] });
+		const { parent } = admissionSession(
+			event => {
+				expect(event.canSelect?.("mock/alt")).toBe(true);
+				return admit("mock/alt");
+			},
+			{ "models.offline": true, modelRoles: { review: "mock/alt" } },
+		);
+		Object.assign(parent, { getActiveModel: undefined, getActiveModelString: () => "mock/target" });
+		const dispatched = captureDispatch();
+		await runStructuredSubagent(request({ session: parent }));
+		expect(dispatched[0]).toMatchObject({ modelOverride: ["mock/alt"] });
+	});
+
+	it("dispatches an approved cross-provider alternate when offline mode is off", async () => {
+		mockDiscovery({ ...AGENT, model: ["mock/target"] });
+		const releases: { reason: string }[] = [];
+		const queried: Record<string, boolean | undefined> = {};
+		const { parent } = admissionSession(
+			event => {
+				queried["other/cross"] = event.canSelect?.("other/cross");
+				return admit("other/cross", "pool", releases);
+			},
+			{ modelRoles: { review: "other/cross" } },
+			[target, alt, cross],
+		);
+		Object.assign(parent, { getActiveModel: () => target });
+		const dispatched = captureDispatch();
+
+		await runStructuredSubagent(request({ session: parent }));
+
+		expect(queried).toEqual({ "other/cross": true });
+		expect(dispatched[0]).toMatchObject({ modelOverride: ["other/cross"], modelRoute: "pool" });
+		expect(releases).toEqual([{ reason: "settled" }]);
 	});
 
 	it("rejects an alternate the controller admits after canSelect denied it, without dispatch or permit", async () => {
